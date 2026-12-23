@@ -79,10 +79,32 @@ function initGoogleSignIn() {
 
 
 /**
+ * 函式名稱：computeLocalSemester
+ * 用途說明：
+ *    依瀏覽器本地日期暫時試算當前學期代碼（8/1~1/14 第1學期；1/15~7/31 第2學期），
+ *    供學生剛登入尚未等待 GAS 回應前先行顯示，避免畫面卡在「學期載入中...」。
+ *    最終寫入與票證學期仍一律以 GAS 後端計算結果為準。
+ * 參數 (Parameters)：
+ *    無
+ * 回傳值 (Returns)：
+ *    @returns {string} 學期代碼字串（例："115-1"）。
+ */
+function computeLocalSemester() {
+  const now = new Date();
+  const rocYear = now.getFullYear() - 1911;
+  const month = now.getMonth() + 1;
+  const day = now.getDate();
+  if (month >= 8) return `${rocYear}-1`;
+  if (month === 1 && day <= 14) return `${rocYear - 1}-1`;
+  return `${rocYear - 1}-2`;
+}
+
+
+/**
  * 函式名稱：handleCredentialResponse
  * 用途說明：
  *    接收 Google 登入回傳之 ID Token (JWT)，解析 Payload 進行前端初步網域檢查，
- *    並交由 GAS 後端執行正式驗簽與讀取學生資料。
+ *    立即預填學號與試算學期（不需等待儲存），並交由 GAS 後端執行正式驗簽與讀取學生資料。
  * 參數 (Parameters)：
  *    @param {Object} response - GIS 回調物件，內含 credential (JWT ID Token 字串)。
  * 回傳值 (Returns)：
@@ -116,6 +138,10 @@ async function handleCredentialResponse(response) {
     document.getElementById("loginSection").style.display = "none";
     document.getElementById("appSection").style.display = "block";
     document.getElementById("userEmailLabel").textContent = currentEmail;
+
+    // 登入當下立即顯示學期與由帳號萃取之學號（無須等 GAS 回應或按下儲存後才出現）
+    document.getElementById("semesterBadge").textContent = computeLocalSemester() + " 學期";
+    document.getElementById("studentId").value = currentAccount;
 
     await loadStudentProfile();
   } catch (err) {
@@ -236,7 +262,7 @@ function populateForm(profile, email, account) {
   document.getElementById("educationSystem").value = profile.education_system || "";
   document.getElementById("department").value = profile.department || "";
   document.getElementById("className").value = profile.class_name || "";
-  document.getElementById("studentId").value = profile.student_id || account || "";
+  document.getElementById("studentId").value = profile.student_id || account || currentAccount || "";
   document.getElementById("studentName").value = profile.student_name || "";
   document.getElementById("childName").value = profile.child_name || "";
   document.getElementById("childBirthday").value = profile.child_birthday || "";
@@ -314,17 +340,34 @@ function toggleAdultRequirement() {
  */
 function renderStatusBanner(data) {
   const status = String(data.review_status || "未上傳").trim();
+  const files = data.files || {};
+  const adultStatus = (data.profile && data.profile.adult_status) ? data.profile.adult_status : "";
   const badge = document.getElementById("reviewStatusBadge");
-  badge.textContent = status;
+
+  // 若狀態仍為「未上傳」但已上傳其中一份文件，明確提示尚缺哪一份文件（例如：在學證明未上傳）
+  let displayStatus = status;
+  let partialMissingHint = "";
+  if (status === "未上傳") {
+    if (files.household && !files.enrollment && adultStatus !== "未成年") {
+      displayStatus = "尚缺在學證明";
+      partialMissingHint = "戶口名簿已上傳成功，但「在學證明」尚未上傳，請補齊後系統將自動轉為「待審」。";
+    } else if (!files.household && files.enrollment) {
+      displayStatus = "尚缺戶口名簿";
+      partialMissingHint = "在學證明已上傳成功，但「戶口名簿」尚未上傳，請補齊後系統將自動轉為「待審」。";
+    }
+  }
+  badge.textContent = displayStatus;
 
   const classMap = {
     "未上傳": "unuploaded",
+    "尚缺在學證明": "pending",
+    "尚缺戶口名簿": "pending",
     "待審": "pending",
     "通過": "pass",
     "退件": "fail",
     "其他": "other"
   };
-  badge.className = "status-badge " + (classMap[status] || "unuploaded");
+  badge.className = "status-badge " + (classMap[displayStatus] || "unuploaded");
 
   const defaultOpinionMap = {
     "未上傳": "尚未完成文件上傳，請先儲存基本資料後上傳證明文件。",
@@ -334,7 +377,7 @@ function renderStatusBanner(data) {
     "其他": "請留意下方審查意見說明，如有疑問請洽 L101 辦公室。"
   };
   document.getElementById("reviewOpinionBox").textContent =
-    data.review_opinion || defaultOpinionMap[status] || "尚無審查意見。";
+    data.review_opinion || partialMissingHint || defaultOpinionMap[status] || "尚無審查意見。";
 
   const remarkWrap = document.getElementById("remarkHistoryWrap");
   if (data.remark_history) {
@@ -344,7 +387,6 @@ function renderStatusBanner(data) {
     remarkWrap.style.display = "none";
   }
 
-  const files = data.files || {};
   document.getElementById("householdFileLabel").textContent =
     files.household ? "目前檔案：" + files.household : "目前檔案：尚未上傳";
   document.getElementById("enrollmentFileLabel").textContent =
