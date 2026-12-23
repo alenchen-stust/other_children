@@ -1,0 +1,52 @@
+# ==============================================================================
+# 檔案名稱：.github/workflows/deploy.yml
+# 專案名稱：其他子女資料審查系統 - 學生端 GitHub Pages 自動部署工作流程
+# 說明：
+#   當程式碼推送至獨立前端儲存庫之 main 分支時，自動封裝靜態檔案並部署至 GitHub Pages。
+#   啟用前請至儲存庫 Settings -> Pages，將 Source 選擇為「GitHub Actions」。
+# ==============================================================================
+
+name: 部署其他子女資料審查學生端至 GitHub Pages
+
+# 觸發條件：推送至 main 分支或手動於 GitHub Actions 介面觸發
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+# 設定最小必要權限以寫入 GitHub Pages 部署
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 防止同時多次推送造成部署競態衝突
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      # 步驟 1：檢出最新前端程式碼
+      - name: 檢出前端程式碼
+        uses: actions/checkout@v4
+
+      # 步驟 2：初始化 GitHub Pages 執行環境
+      - name: 設定 GitHub Pages
+        uses: actions/configure-pages@v5
+
+      # 步驟 3：上傳根目錄純靜態網站檔案為部署封裝（不含內部檔案）
+      - name: 上傳靜態網頁 Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "."
+
+      # 步驟 4：正式發布至 GitHub Pages
+      - name: 部署至 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

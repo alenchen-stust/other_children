@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<!--
+================================================================================
+檔案名稱：index.html
+專案名稱：其他子女資料審查系統 - 學生端上傳與進度查詢網頁 (GitHub Pages)
+用途說明：
+  1. 僅開放南臺科技大學 @stust.edu.tw Google 帳號透過 Google Identity Services 登入。
+  2. 顯示系統自動判定之當前學期（如 115-1）、審查狀態（未上傳/待審/通過/退件/其他）與審查意見。
+  3. 提供 8 欄位基本與其他子女資料表單，資料由 Google Apps Script (GAS) 統一讀寫 Google Sheets，
+     再次登入無須重複填寫且可修改（若狀態為「通過」則鎖定保護）。
+  4. 支援上傳「戶口名簿／戶籍謄本」與「在學證明」（未成年免傳），
+     經 GAS 簽發短期 HMAC 上傳票證後直傳 QNAP NAS 私有目錄。
+================================================================================
+-->
+<html lang="zh-TW">
+
+<head>
+  <!-- 指定 UTF-8 編碼確保繁體中文正確呈現 -->
+  <meta charset="UTF-8">
+  <!-- 響應式視口設定，支援桌面、平板與手機版面 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- 頁面標題 -->
+  <title>其他子女資料審查上傳與查詢系統 | 南臺科技大學學務處課外活動組</title>
+  <!-- 引入 Google Fonts 思源黑體 -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+  <!-- 引入 Google Identity Services (GIS) 官方前端登入 SDK -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <!-- 引入自訂響應式樣式表 -->
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <!-- 主容器：限制最大閱讀寬度為 820px -->
+  <div class="container">
+    <!-- ==================== 頁頭標題區塊 ==================== -->
+    <header class="header">
+      <div class="brand-badge">南臺科技大學 學務處課外活動組</div>
+      <h1>其他子女資料審查上傳與進度查詢系統</h1>
+      <p class="subtitle">限使用學校 Google 帳號（<code>@stust.edu.tw</code>）登入填報與查詢</p>
+    </header>
+
+    <!-- ==================== 未登入畫面：Google 網域登入卡片 ==================== -->
+    <section id="loginSection" class="card login-card">
+      <h2>🔐 請先登入南臺 Google 帳號</h2>
+      <p class="login-desc">
+        本系統僅開放 <strong>stust.edu.tw</strong> 網域帳號登入。登入後系統會自動帶入您先前填寫的基本資料與本學期審查結果。
+      </p>
+      <!-- Google Sign-In 按鈕掛載容器：由 app.js 之 initGoogleSignIn() 動態渲染 -->
+      <div id="googleBtnContainer" class="google-btn-wrap"></div>
+      <p class="login-hint">※ 如無法登入，請確認瀏覽器已切換至 <code>學號@stust.edu.tw</code> 帳號。</p>
+      <!-- 登入錯誤提示區（預設隱藏） -->
+      <div id="loginErrorBox" class="alert alert-danger" style="display: none;"></div>
+    </section>
+
+    <!-- ==================== 已登入主畫面（預設隱藏） ==================== -->
+    <main id="appSection" style="display: none;">
+      <!-- 使用者資訊與登出操作列 -->
+      <div class="card user-bar">
+        <div class="user-info">
+          <span class="term-badge" id="semesterBadge">學期載入中...</span>
+          <span class="user-email" id="userEmailLabel">-</span>
+        </div>
+        <button type="button" id="logoutBtn" class="btn btn-outline" onclick="signOut()">登出帳號</button>
+      </div>
+
+      <!-- 審查狀態與意見即時看板 -->
+      <section class="card status-card" id="statusCard">
+        <div class="status-header">
+          <div>
+            <h2>本學期審查狀態</h2>
+            <p class="muted-text" id="lastReviewTimeLabel">最後審查時間：尚無紀錄</p>
+          </div>
+          <!-- 五態徽章：未上傳 / 待審 / 通過 / 退件 / 其他 -->
+          <span id="reviewStatusBadge" class="status-badge unuploaded">未上傳</span>
+        </div>
+
+        <!-- 通過鎖定警告條（僅狀態為「通過」時顯示） -->
+        <div id="lockedNotice" class="alert alert-success" style="display: none;">
+          🔒 <strong>本學期資料已審查通過並鎖定</strong>：為防止已核准案件遭誤改或抽換證件，系統已鎖定資料修改與檔案重傳功能。如有疑問請洽 L101 辦公室。
+        </div>
+
+        <!-- 審查意見內容區 -->
+        <div class="opinion-block">
+          <div class="opinion-label">審查意見 / 系統提示</div>
+          <div id="reviewOpinionBox" class="opinion-box">尚未上傳資料，請先完成下方基本資料填寫並上傳應備證明文件。</div>
+        </div>
+
+        <!-- 前次退件意見備註區（僅存在歷史退件意見時顯示） -->
+        <div id="remarkHistoryWrap" class="opinion-block" style="display: none;">
+          <div class="opinion-label">前次退件意見紀錄（備註）</div>
+          <div id="remarkHistoryBox" class="opinion-box history-box"></div>
+        </div>
+      </section>
+
+      <!-- 步驟 1：學生基本與其他子女資料表單（8 個必要欄位） -->
+      <section class="card">
+        <div class="section-title-row">
+          <h2>步驟一：填寫 / 確認基本與其他子女資料</h2>
+          <span class="hint-tag">再次登入免重填，可隨時修改</span>
+        </div>
+        <form id="profileForm" onsubmit="handleSaveProfile(event)">
+          <div class="form-grid">
+            <!-- 欄位 1：學制（日間部或進修部） -->
+            <div class="form-group">
+              <label for="educationSystem">學制 <span class="req">*</span></label>
+              <select id="educationSystem" name="education_system" required>
+                <option value="">請選擇學制</option>
+                <option value="日間部">日間部</option>
+                <option value="進修部">進修部</option>
+              </select>
+            </div>
+
+            <!-- 欄位 2：科系 -->
+            <div class="form-group">
+              <label for="department">科系 <span class="req">*</span></label>
+              <input type="text" id="department" name="department" maxlength="40" placeholder="例：資訊工程系" required>
+            </div>
+
+            <!-- 欄位 3：班級 -->
+            <div class="form-group">
+              <label for="className">班級 <span class="req">*</span></label>
+              <input type="text" id="className" name="class_name" maxlength="40" placeholder="例：四技資工三甲" required>
+            </div>
+
+            <!-- 欄位 4：學號（由網域帳號自動帶入並鎖定唯讀以防誤填） -->
+            <div class="form-group">
+              <label for="studentId">學號 <span class="req">*</span></label>
+              <input type="text" id="studentId" name="student_id" maxlength="10" readonly class="readonly-input" required>
+            </div>
+
+            <!-- 欄位 5：學生姓名 -->
+            <div class="form-group">
+              <label for="studentName">學生姓名 <span class="req">*</span></label>
+              <input type="text" id="studentName" name="student_name" maxlength="20" placeholder="請輸入真實中文姓名" required>
+            </div>
+
+            <!-- 欄位 6：其他子女姓名 -->
+            <div class="form-group">
+              <label for="childName">其他子女姓名 <span class="req">*</span></label>
+              <input type="text" id="childName" name="child_name" maxlength="20" placeholder="請輸入兄弟姊妹或其他子女姓名" required>
+            </div>
+
+            <!-- 欄位 7：其他子女生日（變動時自動試算周歲提示） -->
+            <div class="form-group">
+              <label for="childBirthday">其他子女生日 <span class="req">*</span></label>
+              <input type="date" id="childBirthday" name="child_birthday" required onchange="updateAgeHint()">
+              <small id="ageHint" class="field-hint">選擇生日後將自動試算是否滿 18 歲供參考</small>
+            </div>
+
+            <!-- 欄位 8：是否成年（成年/未成年，控制「在學證明」是否需上傳） -->
+            <div class="form-group">
+              <label for="adultStatus">是否成年 <span class="req">*</span></label>
+              <select id="adultStatus" name="adult_status" required onchange="toggleAdultRequirement()">
+                <option value="">請選擇</option>
+                <option value="未成年">未成年（未滿 18 歲，免傳在學證明）</option>
+                <option value="成年">成年（滿 18 歲，須上傳在學證明）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" id="saveProfileBtn" class="btn btn-primary">儲存基本資料</button>
+            <button type="button" id="refreshStatusBtn" class="btn btn-secondary" onclick="loadStudentProfile()">重新整理狀態</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 步驟 2：證明文件上傳區塊 -->
+      <section class="card">
+        <div class="section-title-row">
+          <h2>步驟二：上傳證明文件（僅接受 JPG / PNG / WebP / PDF）</h2>
+          <span class="hint-tag">重複上傳將自動覆蓋，僅保留最後一份</span>
+        </div>
+        <p class="upload-warning">
+          ⚠️ 請先完成「步驟一：儲存基本資料」後再上傳檔案；單檔上限 <strong>10 MB</strong>。若為<strong>退件</strong>後重新上傳，系統將自動把狀態重設為「待審」並保留前次退件意見供對照。
+        </p>
+
+        <!-- 上傳卡片 1：戶口名簿 / 戶籍謄本（必傳） -->
+        <div class="upload-item">
+          <div class="upload-item-info">
+            <h3>1. 戶口名簿 或 戶籍謄本 <span class="badge-required">必傳</span></h3>
+            <p class="file-meta" id="householdFileLabel">目前檔案：尚未上傳</p>
+          </div>
+          <div class="upload-item-controls">
+            <input type="file" id="householdFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf">
+            <button type="button" id="uploadHouseholdBtn" class="btn btn-upload" onclick="handleFileUpload('戶口名簿')">上傳戶口名簿</button>
+          </div>
+        </div>
+
+        <!-- 上傳卡片 2：在學證明（未成年時自動隱藏並標示免傳） -->
+        <div class="upload-item" id="enrollmentUploadCard">
+          <div class="upload-item-info">
+            <h3>2. 在學證明 <span class="badge-required" id="enrollmentBadge">成年必傳</span></h3>
+            <p class="file-meta" id="enrollmentFileLabel">目前檔案：尚未上傳</p>
+          </div>
+          <div class="upload-item-controls">
+            <input type="file" id="enrollmentFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf">
+            <button type="button" id="uploadEnrollmentBtn" class="btn btn-upload" onclick="handleFileUpload('在學證明')">上傳在學證明</button>
+          </div>
+        </div>
+
+        <!-- 未成年免傳提示區 -->
+        <div id="minorExemptNotice" class="alert alert-info" style="display: none;">
+          ℹ️ 您目前勾選為「<strong>未成年</strong>」，依規定<strong>無須上傳在學證明</strong>，完成戶口名簿上傳即自動送出「待審」。
+        </div>
+        <p class="muted-text last-upload-row" id="lastUploadTimeLabel">最後上傳時間：尚無紀錄</p>
+      </section>
+    </main>
+
+    <!-- 頁尾資訊 -->
+    <footer class="footer">
+      <p>南臺科技大學 學務處課外活動組 版權所有 © 2026</p>
+      <p>如有疑義請洽 L101 辦公室或就學貸款專區</p>
+    </footer>
+  </div>
+
+  <!-- 浮動 Toast 提示訊息容器 -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- 引入學生端核心互動腳本 -->
+  <script src="app.js"></script>
+</body>
+
+</html>
