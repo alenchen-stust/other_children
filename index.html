@@ -41,9 +41,21 @@
       <p class="subtitle">限使用學校 Google 帳號（<code>@stust.edu.tw</code>）登入填報與查詢</p>
     </header>
 
+    <!-- ==================== 系統關閉提示畫面（依試算表「系統開關」分頁自動顯示） ==================== -->
+    <section id="systemClosedSection" class="card closed-card" style="display: none;">
+      <div class="closed-icon" aria-hidden="true">🕒</div>
+      <h2>系統目前未開放</h2>
+      <p id="closedPeriodLabel" class="closed-period" style="display: none;"></p>
+      <div id="closedMessageBox" class="closed-message-box">目前非系統開放期間，如有疑問請洽學務處課外活動組（L101）。</div>
+      <div class="form-actions" style="justify-content: center;">
+        <button type="button" id="recheckSystemBtn" class="btn btn-secondary" onclick="checkSystemSwitchStatus()">重新檢查開放狀態</button>
+      </div>
+    </section>
+
     <!-- ==================== 未登入畫面：Google 網域登入卡片 ==================== -->
     <section id="loginSection" class="card login-card">
       <h2>🔐 請先登入南臺 Google 帳號</h2>
+      <p id="openPeriodBanner" class="open-period-banner" style="display: none;"></p>
       <p class="login-desc">
         本系統僅開放 <strong>stust.edu.tw</strong> 網域帳號登入。登入後系統會自動帶入您先前填寫的基本資料與本學期審查結果。
       </p>
@@ -177,27 +189,53 @@
           ⚠️ 請先完成「步驟一：儲存基本資料」後再上傳檔案；單檔上限 <strong>10 MB</strong>。若為<strong>退件</strong>後重新上傳，系統將自動把狀態重設為「待審」並保留前次退件意見供對照。
         </p>
 
-        <!-- 上傳卡片 1：戶口名簿 / 戶籍謄本（必傳） -->
+        <!-- 上傳卡片 1：戶口名簿 / 戶籍謄本（必傳，含上傳後即時內容預覽面板） -->
         <div class="upload-item">
-          <div class="upload-item-info">
-            <h3>1. 戶口名簿 或 戶籍謄本 <span class="badge-required">必傳</span></h3>
-            <p class="file-meta" id="householdFileLabel">目前檔案：尚未上傳</p>
+          <div class="upload-item-header">
+            <div class="upload-item-info">
+              <h3>1. 戶口名簿 或 戶籍謄本 <span class="badge-required">必傳</span></h3>
+              <p class="file-meta" id="householdFileLabel">目前檔案：尚未上傳</p>
+            </div>
+            <div class="upload-item-controls">
+              <input type="file" id="householdFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf">
+              <button type="button" id="uploadHouseholdBtn" class="btn btn-upload" onclick="handleFileUpload('戶口名簿')">上傳戶口名簿</button>
+            </div>
           </div>
-          <div class="upload-item-controls">
-            <input type="file" id="householdFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf">
-            <button type="button" id="uploadHouseholdBtn" class="btn btn-upload" onclick="handleFileUpload('戶口名簿')">上傳戶口名簿</button>
+          <!-- 即時預覽面板：上傳成功當下立即顯示剛上傳內容；重登後亦自動載入 NAS 檔案 -->
+          <div id="householdPreviewPanel" class="preview-panel" style="display: none;">
+            <div class="preview-toolbar">
+              <span id="householdPreviewStatus" class="preview-status">準備載入預覽...</span>
+              <div class="preview-actions">
+                <button type="button" class="btn-preview-link" onclick="reloadDocumentPreview('戶口名簿')">重新載入</button>
+                <a id="householdOpenNewTab" class="btn-preview-link" href="#" target="_blank" rel="noopener noreferrer" style="display: none;">↗ 新分頁開啟</a>
+              </div>
+            </div>
+            <div id="householdPreviewBody" class="preview-body"></div>
           </div>
         </div>
 
-        <!-- 上傳卡片 2：在學證明（未成年時自動隱藏並標示免傳） -->
+        <!-- 上傳卡片 2：在學證明（未成年時自動隱藏並標示免傳，含即時內容預覽面板） -->
         <div class="upload-item" id="enrollmentUploadCard">
-          <div class="upload-item-info">
-            <h3>2. 在學證明 <span class="badge-required" id="enrollmentBadge">成年必傳</span></h3>
-            <p class="file-meta" id="enrollmentFileLabel">目前檔案：尚未上傳</p>
+          <div class="upload-item-header">
+            <div class="upload-item-info">
+              <h3>2. 在學證明 <span class="badge-required" id="enrollmentBadge">成年必傳</span></h3>
+              <p class="file-meta" id="enrollmentFileLabel">目前檔案：尚未上傳</p>
+            </div>
+            <div class="upload-item-controls">
+              <input type="file" id="enrollmentFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf">
+              <button type="button" id="uploadEnrollmentBtn" class="btn btn-upload" onclick="handleFileUpload('在學證明')">上傳在學證明</button>
+            </div>
           </div>
-          <div class="upload-item-controls">
-            <input type="file" id="enrollmentFileInput" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf">
-            <button type="button" id="uploadEnrollmentBtn" class="btn btn-upload" onclick="handleFileUpload('在學證明')">上傳在學證明</button>
+          <!-- 即時預覽面板 -->
+          <div id="enrollmentPreviewPanel" class="preview-panel" style="display: none;">
+            <div class="preview-toolbar">
+              <span id="enrollmentPreviewStatus" class="preview-status">準備載入預覽...</span>
+              <div class="preview-actions">
+                <button type="button" class="btn-preview-link" onclick="reloadDocumentPreview('在學證明')">重新載入</button>
+                <a id="enrollmentOpenNewTab" class="btn-preview-link" href="#" target="_blank" rel="noopener noreferrer" style="display: none;">↗ 新分頁開啟</a>
+              </div>
+            </div>
+            <div id="enrollmentPreviewBody" class="preview-body"></div>
           </div>
         </div>
 

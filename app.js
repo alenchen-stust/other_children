@@ -27,6 +27,9 @@ const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbwf-KJJquNYkvzC
 /** @constant {string} NAS_UPLOAD_URL - NAS 透過 Tailscale Funnel 對外公開之上傳端點 */
 const NAS_UPLOAD_URL = "https://l101-nas.tailbf5fb.ts.net/other_children/api/upload.php";
 
+/** @constant {string} NAS_STUDENT_PREVIEW_URL - NAS 透過 Tailscale Funnel 開放之學生本人唯讀預覽端點 */
+const NAS_STUDENT_PREVIEW_URL = "https://l101-nas.tailbf5fb.ts.net/other_children/api/student_preview.php";
+
 /** @constant {number} MAX_FILE_SIZE_BYTES - 前端初步防呆限制之單檔大小上限（10 MB） */
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 
@@ -39,7 +42,137 @@ let currentAccount = "";
 let currentProfileSaved = false;
 let currentReviewStatus = "未上傳";
 let isLockedApproved = false;
+let isSystemOpen = true;
+let googleSignInInitialized = false;
+let currentUploadedFiles = { household: "", enrollment: "" };
+let previewBlobUrls = { "戶口名簿": "", "在學證明": "" };
 let toastTimer = null;
+
+
+/**
+ * 函式名稱：formatPeriodHint
+ * 用途說明：
+ *    依據系統開關回傳之開放日期與關閉日期組成清楚之期間說明文字。
+ * 參數 (Parameters)：
+ *    @param {Object} switchInfo - GAS 回傳之 system_switch 物件。
+ * 回傳值 (Returns)：
+ *    @returns {string} 格式化之開放期間字串；若兩欄皆空白則回傳空字串。
+ */
+function formatPeriodHint(switchInfo) {
+  if (!switchInfo) return "";
+  const openDate = String(switchInfo.open_date || "").trim();
+  const closeDate = String(switchInfo.close_date || "").trim();
+  if (openDate && closeDate) {
+    return `開放期間：${openDate} ～ ${closeDate}`;
+  }
+  if (openDate) {
+    return `開放起始日期：${openDate}`;
+  }
+  if (closeDate) {
+    return `開放截止日期：${closeDate}`;
+  }
+  return "";
+}
+
+
+/**
+ * 函式名稱：renderSystemClosedView
+ * 用途說明：
+ *    當試算表「系統開關」分頁判定目前不在開放期間時，隱藏登入與主操作區，
+ *    並安全顯示自訂關閉訊息與開放期間（全程使用 .textContent 防 XSS）。
+ * 參數 (Parameters)：
+ *    @param {Object} switchInfo - GAS 回傳之 system_switch 物件。
+ * 回傳值 (Returns)：
+ *    @returns {void}
+ */
+function renderSystemClosedView(switchInfo) {
+  isSystemOpen = false;
+  revokeAllPreviewUrls();
+  document.getElementById("loginSection").style.display = "none";
+  document.getElementById("appSection").style.display = "none";
+  document.getElementById("systemClosedSection").style.display = "block";
+
+  const msg = (switchInfo && switchInfo.message)
+    ? String(switchInfo.message)
+    : "目前非其他子女資料審查系統開放期間，如有疑問請洽學務處課外活動組（L101）。";
+  document.getElementById("closedMessageBox").textContent = msg;
+
+  const periodEl = document.getElementById("closedPeriodLabel");
+  const periodText = formatPeriodHint(switchInfo);
+  if (periodText) {
+    periodEl.textContent = periodText;
+    periodEl.style.display = "inline-block";
+  } else {
+    periodEl.textContent = "";
+    periodEl.style.display = "none";
+  }
+}
+
+
+/**
+ * 函式名稱：checkSystemSwitchStatus
+ * 用途說明：
+ *    於頁面載入（或使用者點擊重新檢查按鈕）時，免登入呼叫 GAS get_system_status
+ *    確認系統是否處於「系統開關」分頁設定之開放期間，並自動切換畫面。
+ *    若暫時網路異常則保留登入介面不誤鎖死（正式寫入與票證仍由 GAS 後端強制把關）。
+ * 參數 (Parameters)：
+ *    無
+ * 回傳值 (Returns)：
+ *    @returns {Promise<void>}
+ */
+async function checkSystemSwitchStatus() {
+  const recheckBtn = document.getElementById("recheckSystemBtn");
+  if (recheckBtn) recheckBtn.disabled = true;
+
+  try {
+    const res = await fetch(GAS_WEB_APP_URL, {
+      method: "POST",
+      mode: "cors",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ action: "get_system_status" })
+    });
+    if (!res.ok) {
+      throw new Error("HTTP " + res.status);
+    }
+    const json = await res.json();
+    if (json.status !== "ok" || !json.system_switch) {
+      throw new Error(json.message || "無法取得系統開關狀態。");
+    }
+
+    const switchInfo = json.system_switch;
+    if (!switchInfo.is_open) {
+      renderSystemClosedView(switchInfo);
+      return;
+    }
+
+    isSystemOpen = true;
+    document.getElementById("systemClosedSection").style.display = "none";
+    const openBanner = document.getElementById("openPeriodBanner");
+    const periodText = formatPeriodHint(switchInfo);
+    if (periodText) {
+      openBanner.textContent = periodText;
+      openBanner.style.display = "inline-block";
+    } else {
+      openBanner.textContent = "";
+      openBanner.style.display = "none";
+    }
+
+    if (!currentIdToken) {
+      document.getElementById("loginSection").style.display = "block";
+      initGoogleSignIn();
+    }
+  } catch (err) {
+    // 若暫時無法連線 GAS，仍呈現登入區並提示（實際寫入仍由後端把關）
+    showToast("檢查系統開放狀態失敗：" + err.message, "info");
+    if (!currentIdToken) {
+      document.getElementById("systemClosedSection").style.display = "none";
+      document.getElementById("loginSection").style.display = "block";
+      initGoogleSignIn();
+    }
+  } finally {
+    if (recheckBtn) recheckBtn.disabled = false;
+  }
+}
 
 
 /**
@@ -53,17 +186,21 @@ let toastTimer = null;
  *    @returns {void}
  */
 function initGoogleSignIn() {
+  if (!isSystemOpen) return;
   if (!window.google || !window.google.accounts || !window.google.accounts.id) {
     setTimeout(initGoogleSignIn, 200);
     return;
   }
 
-  window.google.accounts.id.initialize({
-    client_id: GOOGLE_CLIENT_ID,
-    callback: handleCredentialResponse,
-    hosted_domain: ALLOWED_DOMAIN, // UI 層提示限定 stust.edu.tw（實際強制驗簽於 GAS 後端執行）
-    auto_select: false
-  });
+  if (!googleSignInInitialized) {
+    window.google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      callback: handleCredentialResponse,
+      hosted_domain: ALLOWED_DOMAIN, // UI 層提示限定 stust.edu.tw（實際強制驗簽於 GAS 後端執行）
+      auto_select: false
+    });
+    googleSignInInitialized = true;
+  }
 
   const btnContainer = document.getElementById("googleBtnContainer");
   btnContainer.textContent = "";
@@ -165,16 +302,239 @@ function signOut() {
   if (window.google && window.google.accounts && window.google.accounts.id) {
     window.google.accounts.id.disableAutoSelect();
   }
+  revokeAllPreviewUrls();
   currentIdToken = "";
   currentEmail = "";
   currentAccount = "";
   currentProfileSaved = false;
   isLockedApproved = false;
+  currentUploadedFiles = { household: "", enrollment: "" };
 
   document.getElementById("profileForm").reset();
   document.getElementById("appSection").style.display = "none";
-  document.getElementById("loginSection").style.display = "block";
+  if (isSystemOpen) {
+    document.getElementById("loginSection").style.display = "block";
+    initGoogleSignIn();
+  } else {
+    document.getElementById("systemClosedSection").style.display = "block";
+  }
   showToast("已安全登出帳號。", "info");
+}
+
+
+/**
+ * 函式名稱：getPreviewElementIds
+ * 用途說明：依文件類型取得對應即時預覽面板之各 DOM 元件 ID。
+ * 參數 (Parameters)：
+ *    @param {"戶口名簿"|"在學證明"} docType - 白名單文件類型名稱。
+ * 回傳值 (Returns)：
+ *    @returns {{panel: string, status: string, body: string, openLink: string}} 元件 ID 映射物件。
+ */
+function getPreviewElementIds(docType) {
+  if (docType === "戶口名簿") {
+    return {
+      panel: "householdPreviewPanel",
+      status: "householdPreviewStatus",
+      body: "householdPreviewBody",
+      openLink: "householdOpenNewTab"
+    };
+  }
+  return {
+    panel: "enrollmentPreviewPanel",
+    status: "enrollmentPreviewStatus",
+    body: "enrollmentPreviewBody",
+    openLink: "enrollmentOpenNewTab"
+  };
+}
+
+
+/**
+ * 函式名稱：clearDocumentPreview
+ * 用途說明：
+ *    釋放指定文件之 Blob URL 記憶體並隱藏／清空對應即時預覽面板。
+ * 參數 (Parameters)：
+ *    @param {"戶口名簿"|"在學證明"} docType - 目標文件類型。
+ * 回傳值 (Returns)：
+ *    @returns {void}
+ */
+function clearDocumentPreview(docType) {
+  if (previewBlobUrls[docType]) {
+    URL.revokeObjectURL(previewBlobUrls[docType]);
+    previewBlobUrls[docType] = "";
+  }
+  const ids = getPreviewElementIds(docType);
+  const panel = document.getElementById(ids.panel);
+  const body = document.getElementById(ids.body);
+  const openLink = document.getElementById(ids.openLink);
+  if (body) body.textContent = "";
+  if (openLink) {
+    openLink.href = "#";
+    openLink.style.display = "none";
+  }
+  if (panel) panel.style.display = "none";
+}
+
+
+/**
+ * 函式名稱：revokeAllPreviewUrls
+ * 用途說明：一次清除並釋放所有文件（戶口名簿與在學證明）的預覽資源。
+ * 參數 (Parameters)：
+ *    無
+ * 回傳值 (Returns)：
+ *    @returns {void}
+ */
+function revokeAllPreviewUrls() {
+  clearDocumentPreview("戶口名簿");
+  clearDocumentPreview("在學證明");
+}
+
+
+/**
+ * 函式名稱：renderBlobIntoPreview
+ * 用途說明：
+ *    將本地剛上傳之 File 物件或自 NAS 串流取得之 Blob 安全渲染至對應即時預覽面板。
+ *    - 圖片類型（JPG/PNG/WebP）：建立 <img> 並支援點擊開新分頁檢視原圖。
+ *    - PDF 類型：建立 <iframe> 內嵌即時檢視，並提供「↗ 新分頁開啟」連結相容手機瀏覽器。
+ *    全程採用 DOM API（createElement + textContent），零 .innerHTML 賦值以防 XSS。
+ * 參數 (Parameters)：
+ *    @param {"戶口名簿"|"在學證明"} docType - 文件類型。
+ *    @param {Blob|File} blob - 欲預覽之圖片或 PDF 二進位資料。
+ *    @param {string} filename - 顯示用之檔案名稱。
+ *    @param {string} [sourceNote="已上傳檔案預覽"] - 工具列來源狀態說明文字。
+ * 回傳值 (Returns)：
+ *    @returns {void}
+ */
+function renderBlobIntoPreview(docType, blob, filename, sourceNote) {
+  const ids = getPreviewElementIds(docType);
+  const panel = document.getElementById(ids.panel);
+  const statusEl = document.getElementById(ids.status);
+  const body = document.getElementById(ids.body);
+  const openLink = document.getElementById(ids.openLink);
+
+  if (previewBlobUrls[docType]) {
+    URL.revokeObjectURL(previewBlobUrls[docType]);
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  previewBlobUrls[docType] = objectUrl;
+
+  panel.style.display = "block";
+  statusEl.textContent = `${sourceNote || "已上傳檔案預覽"}：${filename || docType}`;
+  body.textContent = "";
+
+  openLink.href = objectUrl;
+  openLink.style.display = "inline-block";
+
+  const mime = String(blob.type || "").toLowerCase();
+  const isPdf = mime === "application/pdf" || String(filename || "").toLowerCase().endsWith(".pdf");
+
+  if (isPdf) {
+    const iframe = document.createElement("iframe");
+    iframe.className = "preview-pdf-frame";
+    iframe.src = objectUrl;
+    iframe.title = `${docType} PDF 即時預覽`;
+    body.appendChild(iframe);
+  } else {
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.className = "preview-img-link";
+
+    const img = document.createElement("img");
+    img.src = objectUrl;
+    img.alt = `${docType} 上傳內容預覽`;
+    img.className = "preview-img";
+    link.appendChild(img);
+    body.appendChild(link);
+  }
+}
+
+
+/**
+ * 函式名稱：loadUploadedFilePreview
+ * 用途說明：
+ *    向 GAS 申請短期唯讀預覽票證（issue_preview_ticket），再以 POST FormData
+ *    呼叫 NAS student_preview.php 安全取得已上傳檔案 Blob 並渲染於頁面。
+ * 參數 (Parameters)：
+ *    @param {"戶口名簿"|"在學證明"} docType - 文件類型。
+ *    @param {string} filename - Google Sheets 紀錄之已儲存檔名。
+ * 回傳值 (Returns)：
+ *    @returns {Promise<void>}
+ */
+async function loadUploadedFilePreview(docType, filename) {
+  if (!filename || !currentIdToken || !isSystemOpen) {
+    clearDocumentPreview(docType);
+    return;
+  }
+
+  const ids = getPreviewElementIds(docType);
+  const panel = document.getElementById(ids.panel);
+  const statusEl = document.getElementById(ids.status);
+  const body = document.getElementById(ids.body);
+  const openLink = document.getElementById(ids.openLink);
+
+  panel.style.display = "block";
+  statusEl.textContent = `載入預覽中：${filename}...`;
+  openLink.style.display = "none";
+  body.textContent = "";
+  const loadingMsg = document.createElement("p");
+  loadingMsg.className = "preview-placeholder-text";
+  loadingMsg.textContent = "正在安全取得檔案內容，請稍候...";
+  body.appendChild(loadingMsg);
+
+  try {
+    const ticketRes = await callGasApi("issue_preview_ticket", { doc_type: docType });
+    const formData = new FormData();
+    formData.append("ticket_b64", ticketRes.ticket_b64);
+    formData.append("signature", ticketRes.signature);
+
+    const res = await fetch(NAS_STUDENT_PREVIEW_URL, {
+      method: "POST",
+      mode: "cors",
+      body: formData
+    });
+
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        if (errJson && errJson.message) errMsg = errJson.message;
+      } catch (_ignore) {
+        // 非 JSON 回應時保留狀態碼訊息
+      }
+      throw new Error(errMsg);
+    }
+
+    const blob = await res.blob();
+    renderBlobIntoPreview(docType, blob, ticketRes.filename || filename, "已上傳檔案預覽");
+  } catch (err) {
+    statusEl.textContent = `預覽載入失敗：${filename}`;
+    body.textContent = "";
+    const errText = document.createElement("p");
+    errText.className = "preview-placeholder-text preview-error-text";
+    errText.textContent = `無法載入預覽內容（${err.message}），您可點擊右上方「重新載入」重試。`;
+    body.appendChild(errText);
+  }
+}
+
+
+/**
+ * 函式名稱：reloadDocumentPreview
+ * 用途說明：供預覽工具列「重新載入」按鈕呼叫，重新自 NAS 串流取得最新上傳檔案內容。
+ * 參數 (Parameters)：
+ *    @param {"戶口名簿"|"在學證明"} docType - 目標文件類型。
+ * 回傳值 (Returns)：
+ *    @returns {void}
+ */
+function reloadDocumentPreview(docType) {
+  const filename = docType === "戶口名簿"
+    ? currentUploadedFiles.household
+    : currentUploadedFiles.enrollment;
+  if (!filename) {
+    showToast(`目前尚未上傳${docType}檔案。`, "info");
+    return;
+  }
+  loadUploadedFilePreview(docType, filename);
 }
 
 
@@ -213,28 +573,56 @@ async function callGasApi(action, payload) {
 /**
  * 函式名稱：loadStudentProfile
  * 用途說明：
- *    向 GAS 取得本學期審查狀態、已上傳檔名與基本資料（若新學期尚未建檔則自動帶入歷史資料）。
+ *    向 GAS 取得本學期審查狀態、已上傳檔名、系統開關狀態與基本資料，
+ *    並針對已上傳之證明文件自動載入即時預覽（上傳當下可透過 skipPreviewDocType 保留剛渲染之本地預覽不閃爍）。
  * 參數 (Parameters)：
- *    無
+ *    @param {string} [skipPreviewDocType=""] - 可選填剛完成上傳之文件類型，避免重複下載覆蓋本地即時預覽。
  * 回傳值 (Returns)：
  *    @returns {Promise<void>}
  */
-async function loadStudentProfile() {
+async function loadStudentProfile(skipPreviewDocType) {
   if (!currentIdToken) return;
   const refreshBtn = document.getElementById("refreshStatusBtn");
   refreshBtn.disabled = true;
 
   try {
     const data = await callGasApi("get_profile");
+
+    // 同步檢查試算表「系統開關」分頁狀態，若已超過關閉日期立即切換至關閉公告畫面
+    if (data.system_switch && !data.system_switch.is_open) {
+      renderSystemClosedView(data.system_switch);
+      return;
+    }
+
     document.getElementById("semesterBadge").textContent = data.semester + " 學期";
     currentProfileSaved = Boolean(data.is_current_term_exists);
     currentReviewStatus = data.review_status || "未上傳";
     isLockedApproved = Boolean(data.is_locked);
+    currentUploadedFiles = data.files || { household: "", enrollment: "" };
 
     populateForm(data.profile || {}, data.email || currentEmail, data.account || currentAccount);
     renderStatusBanner(data);
     toggleAdultRequirement();
     setFormLocked(isLockedApproved);
+
+    // 依已儲存檔名自動載入即時預覽（若剛上傳該文件則保留本地零延遲預覽）
+    if (skipPreviewDocType !== "戶口名簿") {
+      if (currentUploadedFiles.household) {
+        loadUploadedFilePreview("戶口名簿", currentUploadedFiles.household);
+      } else {
+        clearDocumentPreview("戶口名簿");
+      }
+    }
+    const adultStatus = (data.profile && data.profile.adult_status) ? data.profile.adult_status : "";
+    if (adultStatus === "未成年") {
+      clearDocumentPreview("在學證明");
+    } else if (skipPreviewDocType !== "在學證明") {
+      if (currentUploadedFiles.enrollment) {
+        loadUploadedFilePreview("在學證明", currentUploadedFiles.enrollment);
+      } else {
+        clearDocumentPreview("在學證明");
+      }
+    }
   } catch (err) {
     showToast("讀取資料失敗：" + err.message, "error");
     // 若 Token 過期則自動導回登入畫面
@@ -528,9 +916,12 @@ async function handleFileUpload(docType) {
     }
 
     fileInput.value = "";
+    // 上傳成功當下立即以本地 File 物件零延遲渲染預覽內容，方便學生即時確認影像/PDF 是否清晰正確
+    const savedName = upJson.saved_filename || file.name;
+    renderBlobIntoPreview(docType, file, savedName, "剛上傳即時預覽");
     showToast(upJson.message || (docType + "已上傳成功！"), "success");
-    // 上傳成功後立即重新向 GAS 拉取最新狀態（退件重傳後將顯示「待審」）
-    await loadStudentProfile();
+    // 重新向 GAS 拉取最新狀態（退件重傳將顯示「待審」），並保留剛渲染之本地預覽避免閃爍
+    await loadStudentProfile(docType);
   } catch (err) {
     showToast("上傳失敗：" + err.message, "error");
   } finally {
@@ -561,5 +952,5 @@ function showToast(msg, type) {
 }
 
 
-// DOM 載入完成後啟動 Google 網域登入元件初始化
-window.addEventListener("DOMContentLoaded", initGoogleSignIn);
+// DOM 載入完成後先檢查試算表「系統開關」分頁狀態，開放時才顯示 Google 網域登入按鈕
+window.addEventListener("DOMContentLoaded", checkSystemSwitchStatus);
